@@ -18,7 +18,11 @@
 #endif
 
 /* Number of timer ticks since OS booted. */
+
+
 static int64_t ticks;
+
+static struct list sleep_list;
 
 /* Number of loops per timer tick.
    Initialized by timer_calibrate(). */
@@ -34,7 +38,9 @@ static void real_time_delay (int64_t num, int32_t denom);
    and registers the corresponding interrupt. */
 void
 timer_init (void) 
+
 {
+  list_init (&sleep_list);
   pit_configure_channel (0, 2, TIMER_FREQ);
   intr_register_ext (0x20, timer_interrupt, "8254 Timer");
 }
@@ -92,8 +98,12 @@ timer_sleep (int64_t ticks)
   int64_t start = timer_ticks ();
 
   ASSERT (intr_get_level () == INTR_ON);
-  while (timer_elapsed (start) < ticks) 
-    thread_yield ();
+	enum intr_level old_level = intr_disable();
+	struct thread *cur = thread_current();
+	cur->wakeup_time = start + ticks;
+	list_push_back (&sleep_list, &cur->elem);
+	thread_block();
+	intr_set_level(old_level);
 }
 
 /* Sleeps for approximately MS milliseconds.  Interrupts must be
@@ -172,6 +182,33 @@ timer_interrupt (struct intr_frame *args UNUSED)
 {
   ticks++;
   thread_tick ();
+
+  if (thread_mlfqs)
+    {
+      thread_mlfqs_increment_recent_cpu ();
+
+      if (ticks % TIMER_FREQ == 0)
+        {
+          thread_mlfqs_recalc_load_avg ();
+          thread_mlfqs_recalc_all_recent_cpu ();
+        }
+
+      if (ticks % 4 == 0)
+        thread_mlfqs_recalc_all_priority ();
+    }
+
+  struct list_elem *e = list_begin(&sleep_list);
+  while (e != list_end(&sleep_list))
+        {
+                struct thread *t = list_entry (e, struct thread, elem);
+                if (t->wakeup_time <= ticks)
+                {
+                        e = list_remove(e);
+                        thread_unblock(t);
+                }
+                else 
+                        e = list_next(e);
+        }
 }
 
 /* Returns true if LOOPS iterations waits for more than one timer

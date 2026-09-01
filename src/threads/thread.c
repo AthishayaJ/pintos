@@ -11,6 +11,7 @@
 #include "threads/switch.h"
 #include "threads/synch.h"
 #include "threads/vaddr.h"
+#include "threads/fixed-point.h"
 #ifdef USERPROG
 #include "userprog/process.h"
 #endif
@@ -22,11 +23,15 @@
 
 /* List of processes in THREAD_READY state, that is, processes
    that are ready to run but not actually running. */
-static struct list ready_list;
+struct list ready_list;
+
 
 /* List of all processes.  Processes are added to this list
    when they are first scheduled and removed when they exit. */
 static struct list all_list;
+
+/* System load average, for MLFQS. */
+fixed_t load_avg;
 
 /* Idle thread. */
 static struct thread *idle_thread;
@@ -70,6 +75,7 @@ static void *alloc_frame (struct thread *, size_t size);
 static void schedule (void);
 void thread_schedule_tail (struct thread *prev);
 static tid_t allocate_tid (void);
+static void thread_mlfqs_calculate_priority (struct thread *t);
 
 /* Initializes the threading system by transforming the code
    that's currently running into a thread.  This can't work in
@@ -92,6 +98,8 @@ thread_init (void)
   lock_init (&tid_lock);
   list_init (&ready_list);
   list_init (&all_list);
+
+  load_avg = FP_CONST (0);
 
   /* Set up a thread structure for the running thread. */
   initial_thread = running_thread ();
@@ -183,6 +191,15 @@ thread_create (const char *name, int priority,
   init_thread (t, name, priority);
   tid = t->tid = allocate_tid ();
 
+  t->base_priority = priority;
+  t->waiting_on_lock = NULL;
+  list_init (&t->donations);
+  if (thread_mlfqs)
+    {
+      t->nice = thread_current ()->nice;
+      t->recent_cpu = thread_current ()->recent_cpu;
+    }
+
   /* Stack frame for kernel_thread(). */
   kf = alloc_frame (t, sizeof *kf);
   kf->eip = NULL;
@@ -200,6 +217,9 @@ thread_create (const char *name, int priority,
 
   /* Add to run queue. */
   thread_unblock (t);
+
+  if (priority > thread_get_priority ())
+    thread_yield ();
 
   return tid;
 }
@@ -228,6 +248,13 @@ thread_block (void)
    be important: if the caller had disabled interrupts itself,
    it may expect that it can atomically unblock a thread and
    update other data. */
+bool
+thread_priority_higher (const struct list_elem *a, const struct list_elem *b, void *aux UNUSED) {
+	struct thread *ta = list_entry(a, struct thread, elem);
+	struct thread *tb = list_entry(b, struct thread, elem);
+	return ta->priority > tb->priority;
+}
+
 void
 thread_unblock (struct thread *t) 
 {
@@ -237,7 +264,7 @@ thread_unblock (struct thread *t)
 
   old_level = intr_disable ();
   ASSERT (t->status == THREAD_BLOCKED);
-  list_push_back (&ready_list, &t->elem);
+  list_insert_ordered(&ready_list, &t->elem, thread_priority_higher, NULL);
   t->status = THREAD_READY;
   intr_set_level (old_level);
 }
@@ -308,7 +335,7 @@ thread_yield (void)
 
   old_level = intr_disable ();
   if (cur != idle_thread) 
-    list_push_back (&ready_list, &cur->elem);
+      list_insert_ordered (&ready_list, &cur->elem, thread_priority_higher, NULL);
   cur->status = THREAD_READY;
   schedule ();
   intr_set_level (old_level);
@@ -335,7 +362,29 @@ thread_foreach (thread_action_func *func, void *aux)
 void
 thread_set_priority (int new_priority) 
 {
-  thread_current ()->priority = new_priority;
+  if (thread_mlfqs)
+    return;
+
+  struct thread *cur = thread_current ();
+  cur->base_priority = new_priority;
+
+  /* Effective priority is the higher of base priority and any donation. */
+  int effective = new_priority;
+  struct list_elem *e;
+  for (e = list_begin (&cur->donations); e != list_end (&cur->donations); e = list_next (e))
+    {
+      struct thread *t = list_entry (e, struct thread, donation_elem);
+      if (t->priority > effective)
+        effective = t->priority;
+    }
+  cur->priority = effective;
+
+  if (!list_empty (&ready_list))
+    {
+      struct thread *t = list_entry (list_front (&ready_list), struct thread, elem);
+      if (t->priority > cur->priority)
+        thread_yield ();
+    }
 }
 
 /* Returns the current thread's priority. */
@@ -347,34 +396,124 @@ thread_get_priority (void)
 
 /* Sets the current thread's nice value to NICE. */
 void
-thread_set_nice (int nice UNUSED) 
+thread_set_nice (int nice) 
 {
-  /* Not yet implemented. */
+  struct thread *cur = thread_current ();
+  cur->nice = nice;
+
+  enum intr_level old_level = intr_disable ();
+  thread_mlfqs_calculate_priority (cur);
+  if (!list_empty (&ready_list))
+    {
+      struct thread *t = list_entry (list_front (&ready_list), struct thread, elem);
+      if (t->priority > cur->priority)
+        {
+          intr_set_level (old_level);
+          thread_yield ();
+          return;
+        }
+    }
+  intr_set_level (old_level);
 }
 
 /* Returns the current thread's nice value. */
 int
 thread_get_nice (void) 
 {
-  /* Not yet implemented. */
-  return 0;
+  return thread_current ()->nice;
 }
 
 /* Returns 100 times the system load average. */
 int
 thread_get_load_avg (void) 
 {
-  /* Not yet implemented. */
-  return 0;
+  return FP_ROUND (FP_MULT_INT (load_avg, 100));
 }
 
 /* Returns 100 times the current thread's recent_cpu value. */
 int
 thread_get_recent_cpu (void) 
 {
-  /* Not yet implemented. */
-  return 0;
+  return FP_ROUND (FP_MULT_INT (thread_current ()->recent_cpu, 100));
 }
+
+static void
+thread_mlfqs_calculate_priority (struct thread *t)
+{
+  if (t == idle_thread)
+    return;
+
+  int new_priority = PRI_MAX - FP_ROUND (FP_DIV_INT (t->recent_cpu, 4)) - (t->nice * 2);
+
+  if (new_priority < PRI_MIN)
+    new_priority = PRI_MIN;
+  if (new_priority > PRI_MAX)
+    new_priority = PRI_MAX;
+
+  t->priority = new_priority;
+}
+
+static void
+thread_mlfqs_calculate_recent_cpu (struct thread *t)
+{
+  if (t == idle_thread)
+    return;
+
+  fixed_t two_load = FP_MULT_INT (load_avg, 2);
+  fixed_t coeff = FP_DIV (two_load, FP_ADD_INT (two_load, 1));
+  t->recent_cpu = FP_ADD_INT (FP_MULT (coeff, t->recent_cpu), t->nice);
+}
+
+static void
+thread_mlfqs_calculate_load_avg (void)
+{
+  int ready_threads = list_size (&ready_list);
+  if (thread_current () != idle_thread)
+    ready_threads++;
+
+  fixed_t coeff1 = FP_DIV_INT (FP_CONST (59), 60);
+  fixed_t coeff2 = FP_DIV_INT (FP_CONST (1), 60);
+
+  load_avg = FP_ADD (FP_MULT (coeff1, load_avg), FP_MULT_INT (coeff2, ready_threads));
+}
+
+void
+thread_mlfqs_increment_recent_cpu (void)
+{
+  struct thread *cur = thread_current ();
+  if (cur != idle_thread)
+    cur->recent_cpu = FP_ADD_INT (cur->recent_cpu, 1);
+}
+
+void
+thread_mlfqs_recalc_all_priority (void)
+{
+  struct list_elem *e;
+  for (e = list_begin (&all_list); e != list_end (&all_list); e = list_next (e))
+    {
+      struct thread *t = list_entry (e, struct thread, allelem);
+      thread_mlfqs_calculate_priority (t);
+    }
+  list_sort (&ready_list, thread_priority_higher, NULL);
+}
+
+void
+thread_mlfqs_recalc_all_recent_cpu (void)
+{
+  struct list_elem *e;
+  for (e = list_begin (&all_list); e != list_end (&all_list); e = list_next (e))
+    {
+      struct thread *t = list_entry (e, struct thread, allelem);
+      thread_mlfqs_calculate_recent_cpu (t);
+    }
+}
+
+void
+thread_mlfqs_recalc_load_avg (void)
+{
+  thread_mlfqs_calculate_load_avg ();
+}
+
 
 /* Idle thread.  Executes when no other thread is ready to run.
 
@@ -462,6 +601,13 @@ init_thread (struct thread *t, const char *name, int priority)
   strlcpy (t->name, name, sizeof t->name);
   t->stack = (uint8_t *) t + PGSIZE;
   t->priority = priority;
+  t->magic = THREAD_MAGIC;
+  t->priority = priority;
+  t->base_priority = priority;
+  t->waiting_on_lock = NULL;
+  list_init (&t->donations);
+  t->nice = 0;
+  t->recent_cpu = FP_CONST (0);
   t->magic = THREAD_MAGIC;
 
   old_level = intr_disable ();

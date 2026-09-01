@@ -1,4 +1,6 @@
 #include "threads/init.h"
+#include "devices/shutdown.h"
+#include "devices/rtc.h"
 #include <console.h>
 #include <debug.h>
 #include <inttypes.h>
@@ -133,7 +135,58 @@ pintos_init (void)
     /* Run actions specified on kernel command line. */
     run_actions (argv);
   } else {
-    // TODO: no command line passed to kernel. Run interactively 
+	char buf[128];
+	int i;
+
+	printf("CS2042> ");
+
+	while (1) {
+		i = 0;
+		while (1) {
+			char c = input_getc ();
+			if (c == 13 || c == 10) {
+				putchar (10);
+				break;
+			}
+			putchar (c);
+			buf[i++] = c;
+		}
+		buf[i] = 0;
+
+		if (strcmp (buf, "whoami") == 0) {
+			printf("CS2042 - Athishaya J. - 240051V");
+			putchar(10);
+		}
+		else if (strcmp (buf, "exit") == 0) {
+			printf ("Exiting interactive shell...Bye!");
+			putchar(10);
+			break;
+		}
+		else if (strcmp (buf,"shutdown") == 0) {
+			shutdown_power_off();
+		}
+		else if (strcmp (buf, "priority") == 0) {
+			printf ("Priority: %d", thread_get_priority());
+			putchar(10);
+		}
+		else if (strcmp (buf, "time") == 0) {
+			printf("Time: %d seconds since epoch", (int) rtc_get_time());
+			putchar(10);
+		}
+		else if (strcmp (buf, "ram") == 0) {
+			printf("RAM: %d kB available", (int) (init_ram_pages * PGSIZE / 1024));
+			putchar(10);
+		}
+		else if (strcmp (buf, "thread") == 0) {
+			thread_print_stats();
+		}
+		else {
+			printf("Unknown command: ");
+			printf(buf);
+			putchar(10);
+		}
+		printf("CS2042> ");
+	}
   }
 
   /* Finish up. */

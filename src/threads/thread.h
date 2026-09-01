@@ -4,6 +4,9 @@
 #include <debug.h>
 #include <list.h>
 #include <stdint.h>
+#include "threads/fixed-point.h"
+
+struct lock;
 
 /* States in a thread's life cycle. */
 enum thread_status
@@ -88,6 +91,13 @@ struct thread
     char name[16];                      /* Name (for debugging purposes). */
     uint8_t *stack;                     /* Saved stack pointer. */
     int priority;                       /* Priority. */
+    int base_priority;			/*Priority without donations*/
+    struct lock *waiting_on_lock;	/*lock this thread is blocked on, if any */
+    struct list donations; 		/*threads that have donated to this one */
+    struct list_elem donation_elem; 	/*for being in another's donations list*/
+    int64_t wakeup_time;                /*Time (in ticks) to wake up.*/
+    int nice;                           /* Niceness value for MLFQS. */
+    fixed_t recent_cpu;                 /* Recent CPU usage for MLFQS. */
     struct list_elem allelem;           /* List element for all threads list. */
 
     /* Shared between thread.c and synch.c. */
@@ -106,6 +116,7 @@ struct thread
    If true, use multi-level feedback queue scheduler.
    Controlled by kernel command-line option "-o mlfqs". */
 extern bool thread_mlfqs;
+extern fixed_t load_avg;
 
 void thread_init (void);
 void thread_start (void);
@@ -131,11 +142,18 @@ typedef void thread_action_func (struct thread *t, void *aux);
 void thread_foreach (thread_action_func *, void *);
 
 int thread_get_priority (void);
+bool thread_priority_higher (const struct list_elem *a, const struct list_elem *b, void *aux);
+extern struct list ready_list;
 void thread_set_priority (int);
 
 int thread_get_nice (void);
 void thread_set_nice (int);
 int thread_get_recent_cpu (void);
 int thread_get_load_avg (void);
+int thread_get_load_avg (void);
+void thread_mlfqs_increment_recent_cpu (void);
+void thread_mlfqs_recalc_all_priority (void);
+void thread_mlfqs_recalc_all_recent_cpu (void);
+void thread_mlfqs_recalc_load_avg (void);
 
 #endif /* threads/thread.h */
