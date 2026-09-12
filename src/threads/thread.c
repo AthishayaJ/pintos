@@ -611,6 +611,15 @@ init_thread (struct thread *t, const char *name, int priority)
   t->magic = THREAD_MAGIC;
 
   old_level = intr_disable ();
+
+  #ifdef USERPROG
+    t->exit_status = -1;   /* Default if the process is killed without calling exit(). */
+    list_init (&t->open_files);
+    t->next_fd = 2;   /* 0 = stdin, 1 = stdout are reserved. */
+    list_init (&t->children);
+    t->my_status = NULL;
+    t->exec_file = NULL;
+  #endif
   list_push_back (&all_list, &t->allelem);
   intr_set_level (old_level);
 }

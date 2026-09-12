@@ -83,6 +83,12 @@ typedef int tid_t;
    only because they are mutually exclusive: only a thread in the
    ready state is on the run queue, whereas only a thread in the
    blocked state is on a semaphore wait list. */
+
+#ifdef USERPROG
+struct child_status;
+struct file;
+#endif
+
 struct thread
   {
     /* Owned by thread.c. */
@@ -106,6 +112,12 @@ struct thread
 #ifdef USERPROG
     /* Owned by userprog/process.c. */
     uint32_t *pagedir;                  /* Page directory. */
+    int exit_status;                     /* Exit status of the thread. */
+    struct list open_files;                   /* List of open files. */
+    int next_fd;                         /* Next file descriptor to assign. */
+    struct list children;               /* List of child processes. */
+    struct child_status *my_status;  /* Status of this thread as a child. */
+    struct file *exec_file;                     /* Executable file for this process. */
 #endif
 
     /* Owned by thread.c. */

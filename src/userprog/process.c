@@ -8,6 +8,7 @@
 #include "userprog/gdt.h"
 #include "userprog/pagedir.h"
 #include "userprog/tss.h"
+#include "userprog/syscall.h"
 #include "filesys/directory.h"
 #include "filesys/file.h"
 #include "filesys/filesys.h"
@@ -17,9 +18,37 @@
 #include "threads/palloc.h"
 #include "threads/thread.h"
 #include "threads/vaddr.h"
+#include "threads/malloc.h"
+#include "threads/synch.h"
 
 static thread_func start_process NO_RETURN;
 static bool load (const char *cmdline, void (**eip) (void), void **esp);
+
+/* Shared between a parent and one of its children, so the parent
+   can learn whether the child loaded successfully and, later,
+   retrieve its exit status even after the child has terminated. */
+struct child_status
+  {
+    tid_t tid;                     /* Child's tid. */
+    int exit_status;               /* Exit status (valid once exited). */
+    bool exited;                   /* Has the child exited? */
+    bool load_success;             /* Did the executable load successfully? */
+    bool waited;                   /* Has the parent already waited on this child? */
+    int ref_cnt;                   /* 2 while both parent and child are alive;
+                                       whoever drops it to 0 frees this struct. */
+    struct lock ref_lock;          /* Protects ref_cnt. */
+    struct semaphore load_sema;    /* Child ups this once load() finishes. */
+    struct semaphore exit_sema;    /* Child ups this when it exits. */
+    struct list_elem elem;         /* List element for the parent's children list. */
+  };
+
+/* Bundles what start_process needs: the command line to load and
+   the child_status shared with the parent. */
+struct start_process_aux
+  {
+    char *file_name;
+    struct child_status *cs;
+  };
 
 /* Starts a new thread running a user program loaded from
    FILENAME.  The new thread may be scheduled (and may even exit)
@@ -29,7 +58,11 @@ tid_t
 process_execute (const char *file_name) 
 {
   char *fn_copy;
+  char *prog_name;
+  char *save_ptr;
   tid_t tid;
+  struct child_status *cs;
+  struct start_process_aux *aux;
 
   /* Make a copy of FILE_NAME.
      Otherwise there's a race between the caller and load(). */
@@ -37,22 +70,81 @@ process_execute (const char *file_name)
   if (fn_copy == NULL)
     return TID_ERROR;
   strlcpy (fn_copy, file_name, PGSIZE);
+    
+  prog_name = palloc_get_page (0);
+  if (prog_name == NULL)
+    {
+      palloc_free_page (fn_copy);
+      return TID_ERROR;
+    }
+  strlcpy (prog_name, file_name, PGSIZE);
+  strtok_r (prog_name, " ", &save_ptr);
+
+  /* Set up the shared child_status before creating the thread. */
+  cs = malloc (sizeof *cs);
+  if (cs == NULL)
+    {
+      palloc_free_page (fn_copy);
+      palloc_free_page (prog_name);
+      return TID_ERROR;
+    }
+  cs->exit_status = -1;
+  cs->exited = false;
+  cs->load_success = false;
+  cs->waited = false;
+  cs->ref_cnt = 2;
+  lock_init (&cs->ref_lock);
+  sema_init (&cs->load_sema, 0);
+  sema_init (&cs->exit_sema, 0);
+
+  aux = malloc (sizeof *aux);
+  if (aux == NULL)
+    {
+      free (cs);
+      palloc_free_page (fn_copy);
+      palloc_free_page (prog_name);
+      return TID_ERROR;
+    }
+  aux->file_name = fn_copy;
+  aux->cs = cs;
 
   /* Create a new thread to execute FILE_NAME. */
-  tid = thread_create (file_name, PRI_DEFAULT, start_process, fn_copy);
+  tid = thread_create (prog_name, PRI_DEFAULT, start_process, aux);
+  palloc_free_page (prog_name);
+
   if (tid == TID_ERROR)
-    palloc_free_page (fn_copy); 
+    {
+      palloc_free_page (fn_copy);
+      free (aux);
+      free (cs);
+      return TID_ERROR;
+    }
+
+  cs->tid = tid;
+  list_push_back (&thread_current ()->children, &cs->elem);
+
+  /* Wait for the child to finish loading, so we know whether it
+     succeeded before returning to the caller. */
+  sema_down (&cs->load_sema);
+
+  if (!cs->load_success)
+    return TID_ERROR;
+
   return tid;
 }
 
 /* A thread function that loads a user process and starts it
    running. */
 static void
-start_process (void *file_name_)
+start_process (void *aux_)
 {
-  char *file_name = file_name_;
+  struct start_process_aux *aux = aux_;
+  char *file_name = aux->file_name;
+  struct child_status *cs = aux->cs;
   struct intr_frame if_;
   bool success;
+
+  thread_current ()->my_status = cs;
 
   /* Initialize interrupt frame and load executable. */
   memset (&if_, 0, sizeof if_);
@@ -61,8 +153,13 @@ start_process (void *file_name_)
   if_.eflags = FLAG_IF | FLAG_MBS;
   success = load (file_name, &if_.eip, &if_.esp);
 
+  /* Tell the parent whether we loaded successfully. */
+  cs->load_success = success;
+  sema_up (&cs->load_sema);
+
   /* If load failed, quit. */
   palloc_free_page (file_name);
+  free (aux);
   if (!success) 
     thread_exit ();
 
@@ -86,9 +183,46 @@ start_process (void *file_name_)
    This function will be implemented in problem 2-2.  For now, it
    does nothing. */
 int
-process_wait (tid_t child_tid UNUSED) 
+process_wait (tid_t child_tid) 
 {
-  return -1;
+  struct thread *cur = thread_current ();
+  struct list_elem *e;
+  struct child_status *cs = NULL;
+  int status;
+
+  for (e = list_begin (&cur->children); e != list_end (&cur->children);
+       e = list_next (e))
+    {
+      struct child_status *c = list_entry (e, struct child_status, elem);
+      if (c->tid == child_tid)
+        {
+          cs = c;
+          break;
+        }
+    }
+
+  if (cs == NULL || cs->waited)
+    return -1;
+
+  cs->waited = true;
+
+  /* Wait for the child to exit (returns immediately if it already
+     has, since sema_up() was already called). */
+  sema_down (&cs->exit_sema);
+
+  status = cs->exit_status;
+  list_remove (&cs->elem);
+
+  lock_acquire (&cs->ref_lock);
+  if (--cs->ref_cnt == 0)
+    {
+      lock_release (&cs->ref_lock);
+      free (cs);
+    }
+  else
+    lock_release (&cs->ref_lock);
+
+  return status;
 }
 
 /* Free the current process's resources. */
@@ -97,6 +231,50 @@ process_exit (void)
 {
   struct thread *cur = thread_current ();
   uint32_t *pd;
+
+  if (cur->exec_file != NULL)
+    file_close (cur->exec_file);
+
+  close_all_open_files (cur);
+
+  if (cur->pagedir != NULL)
+    printf ("%s: exit(%d)\n", cur->name, cur->exit_status);
+
+  /* Report our exit status to our parent, if we have one waiting
+     (or that might wait later) on us. */
+  if (cur->my_status != NULL)
+    {
+      struct child_status *cs = cur->my_status;
+      cs->exit_status = cur->exit_status;
+      cs->exited = true;
+      sema_up (&cs->exit_sema);
+
+      lock_acquire (&cs->ref_lock);
+      if (--cs->ref_cnt == 0)
+        {
+          lock_release (&cs->ref_lock);
+          free (cs);
+        }
+      else
+        lock_release (&cs->ref_lock);
+    }
+
+  /* We are never going to wait for any of our own children now,
+     so drop our reference to each of them. */
+  while (!list_empty (&cur->children))
+    {
+      struct list_elem *e = list_pop_front (&cur->children);
+      struct child_status *cs = list_entry (e, struct child_status, elem);
+
+      lock_acquire (&cs->ref_lock);
+      if (--cs->ref_cnt == 0)
+        {
+          lock_release (&cs->ref_lock);
+          free (cs);
+        }
+      else
+        lock_release (&cs->ref_lock);
+    }
 
   /* Destroy the current process's page directory and switch back
      to the kernel-only page directory. */
@@ -197,6 +375,7 @@ struct Elf32_Phdr
 
 static bool setup_stack (void **esp);
 static bool validate_segment (const struct Elf32_Phdr *, struct file *);
+static bool push_arguments (void **esp, const char *cmd_line);
 static bool load_segment (struct file *file, off_t ofs, uint8_t *upage,
                           uint32_t read_bytes, uint32_t zero_bytes,
                           bool writable);
@@ -214,6 +393,15 @@ load (const char *file_name, void (**eip) (void), void **esp)
   off_t file_ofs;
   bool success = false;
   int i;
+  char *fn_copy, *prog_name, *save_ptr; 
+
+  lock_acquire (&filesys_lock);
+
+  fn_copy = palloc_get_page (0);
+  if (fn_copy == NULL)
+    goto done;
+  strlcpy (fn_copy, file_name, PGSIZE);
+  prog_name = strtok_r (fn_copy, " ", &save_ptr);
 
   /* Allocate and activate page directory. */
   t->pagedir = pagedir_create ();
@@ -222,12 +410,14 @@ load (const char *file_name, void (**eip) (void), void **esp)
   process_activate ();
 
   /* Open executable file. */
-  file = filesys_open (file_name);
+  file = filesys_open (prog_name);
   if (file == NULL) 
     {
-      printf ("load: %s: open failed\n", file_name);
+      printf ("load: %s: open failed\n", prog_name);
       goto done; 
     }
+  
+    file_deny_write (file);
 
   /* Read and verify executable header. */
   if (file_read (file, &ehdr, sizeof ehdr) != sizeof ehdr
@@ -305,6 +495,9 @@ load (const char *file_name, void (**eip) (void), void **esp)
   if (!setup_stack (esp))
     goto done;
 
+  if (!push_arguments (esp, file_name))
+    goto done;
+
   /* Start address. */
   *eip = (void (*) (void)) ehdr.e_entry;
 
@@ -312,7 +505,13 @@ load (const char *file_name, void (**eip) (void), void **esp)
 
  done:
   /* We arrive here whether the load is successful or not. */
-  file_close (file);
+  if (fn_copy != NULL)
+    palloc_free_page (fn_copy);
+  if (success)
+    thread_current ()->exec_file = file;
+  else
+    file_close (file);
+  lock_release (&filesys_lock);
   return success;
 }
 
@@ -421,6 +620,74 @@ load_segment (struct file *file, off_t ofs, uint8_t *upage,
       zero_bytes -= page_zero_bytes;
       upage += PGSIZE;
     }
+  return true;
+}
+
+#define MAX_ARGS 64
+
+/* Pushes CMD_LINE's words onto the stack at *ESP as argv[],
+   following the 80x86 calling convention, after setup_stack()
+   has already placed *esp at PHYS_BASE. */
+static bool
+push_arguments (void **esp, const char *cmd_line)
+{
+  char *fn_copy, *token, *save_ptr;
+  char *argv[MAX_ARGS];
+  uint32_t argv_addr[MAX_ARGS];
+  int argc = 0, i;
+
+  fn_copy = palloc_get_page (0);
+  if (fn_copy == NULL)
+    return false;
+  strlcpy (fn_copy, cmd_line, PGSIZE);
+
+  for (token = strtok_r (fn_copy, " ", &save_ptr); token != NULL;
+       token = strtok_r (NULL, " ", &save_ptr))
+    {
+      if (argc >= MAX_ARGS)
+        break;
+      argv[argc++] = token;
+    }
+
+  /* Push the argument strings themselves, right to left. */
+  for (i = argc - 1; i >= 0; i--)
+    {
+      size_t len = strlen (argv[i]) + 1;
+      *esp = (uint8_t *) *esp - len;
+      memcpy (*esp, argv[i], len);
+      argv_addr[i] = (uint32_t) *esp;
+    }
+
+  /* Round down to a multiple of 4 for word alignment. */
+  *esp = (void *) ((uint32_t) *esp & ~0x3);
+
+  /* Null sentinel: argv[argc] == NULL. */
+  *esp = (uint8_t *) *esp - sizeof (char *);
+  *(uint32_t *) *esp = 0;
+
+  /* Push argv[i] pointers, right to left. */
+  for (i = argc - 1; i >= 0; i--)
+    {
+      *esp = (uint8_t *) *esp - sizeof (char *);
+      *(uint32_t *) *esp = argv_addr[i];
+    }
+
+  /* Push argv (address of argv[0]). */
+  {
+    uint32_t argv0_ptr = (uint32_t) *esp;
+    *esp = (uint8_t *) *esp - sizeof (char **);
+    *(uint32_t *) *esp = argv0_ptr;
+  }
+
+  /* Push argc. */
+  *esp = (uint8_t *) *esp - sizeof (int);
+  *(int *) *esp = argc;
+
+  /* Fake return address. */
+  *esp = (uint8_t *) *esp - sizeof (void *);
+  *(uint32_t *) *esp = 0;
+
+  palloc_free_page (fn_copy);
   return true;
 }
 
